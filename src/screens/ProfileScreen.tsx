@@ -34,8 +34,9 @@ export default function ProfileScreen({ navigation }: any) {
         setUser({ name: u?.name || "Pelanggan Tallero", email: u?.email || "-" });
       }
 
-      const res = await api.get("/vehicles");
-      const list = unwrapData(res);
+      const res = await api.get("/vehicles/my");
+      const rawVehicles = unwrapData(res);
+      const list = Array.isArray(rawVehicles) ? rawVehicles : rawVehicles?.vehicles;
       if (Array.isArray(list)) setVehicles(list);
     } finally {
       setLoading(false);
@@ -238,6 +239,9 @@ const styles = StyleSheet.create({
     fontSize: 13,
     color: "#0F172A",
     marginBottom: 10,
+    ...Platform.select({
+      web: { outlineWidth: 0, outlineStyle: "none" } as any,
+    }),
   },
   saveBtn: { backgroundColor: "#1D4ED8", paddingVertical: 14, borderRadius: 12, alignItems: "center", marginTop: 4 },
   saveBtnText: { color: "#FFFFFF", fontSize: 14, fontWeight: "700" },

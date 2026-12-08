@@ -1,5 +1,5 @@
 export type RootStackParamList = {
-  Login: undefined;
+  Login: { email?: string; password?: string } | undefined;
   Register: undefined;
   MainApp: undefined;
 };

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useCallback } from "react";
 import {
   View,
   Text,
@@ -7,14 +7,30 @@ import {
   TextInput,
   Modal,
   Image,
-  Alert,
   ActivityIndicator,
   StyleSheet,
   Platform,
 } from "react-native";
+import { useFocusEffect } from "@react-navigation/native";
 import { Ionicons } from "@expo/vector-icons";
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import api, { unwrapData } from "../services/api";
+import api, {
+  unwrapData,
+  SERVER_URL,
+  getErrorMessage,
+  createMidtransSnapSession,
+} from "../services/api";
+import InlineVehicleForm from "../components/InlineVehicleForm";
+import BookingSuccessModal, { BookingSuccessSummary } from "../components/BookingSuccessModal";
+import MidtransPaymentModal, { MidtransPaymentSession } from "../components/MidtransPaymentModal";
+import {
+  PAYMENT_METHODS,
+  PaymentMethodCode,
+  TIME_SLOTS,
+  buildBookingDateIso,
+  getPaymentMethodLabel,
+  isOnlinePayment,
+} from "../constants/booking";
 
 interface OutletItem {
   id: string;
@@ -43,10 +59,14 @@ interface VehicleItem {
 }
 
 const SERVICE_IMAGES = [
-  "https://images.unsplash.com/photo-1619642751034-765dfdf7c58e?auto=format&fit=crop&w=600&q=80",
-  "https://images.unsplash.com/photo-1486262715619-67b85e0b08d3?auto=format&fit=crop&w=600&q=80",
-  "https://images.unsplash.com/photo-1503376780353-7e6692767b70?auto=format&fit=crop&w=600&q=80",
-  "https://images.unsplash.com/photo-1549317661-bd32c8ce0db2?auto=format&fit=crop&w=600&q=80",
+  `${SERVER_URL}/uploads/images/air-filter.png`,
+  `${SERVER_URL}/uploads/images/oil-car.png`,
+  `${SERVER_URL}/uploads/images/battery.png`,
+  `${SERVER_URL}/uploads/images/workshop.jpg`,
+  `${SERVER_URL}/uploads/images/brake-pad.png`,
+  `${SERVER_URL}/uploads/images/tire.png`,
+  `${SERVER_URL}/uploads/images/fluid.png`,
+  `${SERVER_URL}/uploads/images/spark-plug.png`,
 ];
 
 const CATEGORIES = [
@@ -76,7 +96,34 @@ export default function HomeScreen({ navigation }: any) {
   const [outletModal, setOutletModal] = useState(false);
   const [selectedVehicle, setSelectedVehicle] = useState<string>("");
   const [selectedTime, setSelectedTime] = useState("10:00");
+  const [selectedPayment, setSelectedPayment] = useState<PaymentMethodCode>("CASH");
+  const [showInlineVehicle, setShowInlineVehicle] = useState(false);
+  const [bookingError, setBookingError] = useState<string | null>(null);
   const [bookingLoading, setBookingLoading] = useState(false);
+  const [successSummary, setSuccessSummary] = useState<BookingSuccessSummary | null>(null);
+  const [paymentSession, setPaymentSession] = useState<MidtransPaymentSession | null>(null);
+
+  const refreshVehicles = useCallback(async () => {
+    try {
+      const vehRes = await api.get("/vehicles/my");
+      const rawVehicles = unwrapData(vehRes);
+      const list = Array.isArray(rawVehicles) ? rawVehicles : rawVehicles?.vehicles;
+      if (Array.isArray(list)) {
+        setVehicles(list);
+        if (list.length > 0) {
+          setSelectedVehicle((prev) => prev || list[0].id);
+        }
+      }
+    } catch {
+      // Ignore silent vehicle refresh errors on initial load
+    }
+  }, []);
+
+  useFocusEffect(
+    useCallback(() => {
+      refreshVehicles();
+    }, [refreshVehicles])
+  );
 
   useEffect(() => {
     const loadAllData = async () => {
@@ -90,11 +137,12 @@ export default function HomeScreen({ navigation }: any) {
         const [outRes, srvRes, vehRes] = await Promise.allSettled([
           api.get("/outlets"),
           api.get("/services"),
-          api.get("/vehicles"),
+          api.get("/vehicles/my"),
         ]);
 
         if (outRes.status === "fulfilled") {
-          const list = unwrapData(outRes.value);
+          const rawOutlets = unwrapData(outRes.value);
+          const list = Array.isArray(rawOutlets) ? rawOutlets : rawOutlets?.outlets;
           if (Array.isArray(list)) {
             setOutlets(list);
             if (list.length > 0) setActiveOutlet(list[0]);
@@ -102,11 +150,18 @@ export default function HomeScreen({ navigation }: any) {
         }
 
         if (srvRes.status === "fulfilled") {
-          const list = unwrapData(srvRes.value);
+          const rawServices = unwrapData(srvRes.value);
+          const list = Array.isArray(rawServices) ? rawServices : rawServices?.services;
           if (Array.isArray(list)) {
             setServices(
               list.map((s: any, idx: number) => ({
                 ...s,
+                durationMinutes: s.durationMinutes || s.estimatedTime || 60,
+                description:
+                  s.description ||
+                  (s.category?.name
+                    ? `Layanan kategori ${s.category.name} oleh teknisi berpengalaman Tallero.`
+                    : "Layanan perawatan kendaraan profesional oleh teknisi berpengalaman Tallero."),
                 rating: s.rating || "4.9",
                 reviewsCount: s.reviewsCount || 120,
                 imageUrl: s.imageUrl || SERVICE_IMAGES[idx % SERVICE_IMAGES.length],
@@ -116,7 +171,8 @@ export default function HomeScreen({ navigation }: any) {
         }
 
         if (vehRes.status === "fulfilled") {
-          const list = unwrapData(vehRes.value);
+          const rawVehicles = unwrapData(vehRes.value);
+          const list = Array.isArray(rawVehicles) ? rawVehicles : rawVehicles?.vehicles;
           if (Array.isArray(list)) {
             setVehicles(list);
             if (list.length > 0) setSelectedVehicle(list[0].id);
@@ -139,40 +195,72 @@ export default function HomeScreen({ navigation }: any) {
     s.name.toLowerCase().includes(searchText.toLowerCase())
   );
 
+  const openServiceDetail = (srv: ServiceItem) => {
+    setBookingError(null);
+    setShowInlineVehicle(vehicles.length === 0);
+    setDetailService(srv);
+  };
+
   const handleQuickBook = async (service: ServiceItem) => {
+    setBookingError(null);
+
     if (!activeOutlet) {
-      Alert.alert("Cabang Belum Dipilih", "Silakan pilih cabang bengkel terlebih dahulu.");
+      setBookingError("Silakan pilih cabang bengkel terlebih dahulu.");
       return;
     }
     if (!selectedVehicle) {
-      Alert.alert(
-        "Kendaraan Belum Ada",
-        "Tambahkan data kendaraan terlebih dahulu di halaman Profil.",
-        [{ text: "Ke Profil", onPress: () => { setDetailService(null); navigation.navigate("Profile"); } }]
-      );
+      setShowInlineVehicle(true);
+      setBookingError("Pilih atau tambahkan data kendaraan Anda terlebih dahulu.");
       return;
     }
 
     try {
       setBookingLoading(true);
-      await api.post("/bookings", {
-        vehicleId: selectedVehicle,
-        outletId: activeOutlet.id,
-        serviceIds: [service.id],
-        scheduledAt: new Date().toISOString(),
+      const res = await api.post("/bookings", {
+        vehicleId: Number(selectedVehicle),
+        outletId: Number(activeOutlet.id),
+        serviceId: Number(service.id),
+        bookingDate: buildBookingDateIso(selectedTime),
+        paymentMethod: selectedPayment,
       });
 
-      setDetailService(null);
-      Alert.alert(
-        "Reservasi Berhasil",
-        `${service.name} di ${activeOutlet.name} pukul ${selectedTime} WIB telah dijadwalkan.`,
-        [{ text: "Lihat Riwayat", onPress: () => navigation.navigate("History") }]
-      );
+      const rawBooking = unwrapData(res);
+      const created = rawBooking?.booking || rawBooking;
+      const chosenVehicle = vehicles.find((v) => String(v.id) === String(selectedVehicle));
+      const bookingCode = created?.bookingCode || `TLR-${created?.id || "BARU"}`;
+      const totalPrice = Number(created?.totalPrice ?? service.price);
+      const paymentLabel = getPaymentMethodLabel(selectedPayment);
+      const summary: BookingSuccessSummary = {
+        bookingCode,
+        serviceName: service.name,
+        outletName: activeOutlet.name,
+        scheduleLabel: `Hari ini • ${selectedTime} WIB`,
+        vehicleLabel: chosenVehicle
+          ? `${chosenVehicle.brand} ${chosenVehicle.model} (${chosenVehicle.licensePlate})`
+          : "Kendaraan Terpilih",
+        paymentLabel,
+        totalPrice,
+      };
+
+      if (isOnlinePayment(selectedPayment)) {
+        const snap = await createMidtransSnapSession(created.id);
+        setDetailService(null);
+        setPaymentSession({
+          bookingId: created.id,
+          bookingCode,
+          serviceName: service.name,
+          paymentMethod: selectedPayment,
+          paymentMethodLabel: paymentLabel,
+          totalPrice,
+          redirectUrl: snap.redirectUrl,
+          summary,
+        });
+      } else {
+        setDetailService(null);
+        setSuccessSummary(summary);
+      }
     } catch (err: any) {
-      Alert.alert(
-        "Gagal Booking",
-        err?.response?.data?.message || "Terjadi kesalahan saat membuat reservasi."
-      );
+      setBookingError(getErrorMessage(err, "Terjadi kesalahan saat membuat reservasi."));
     } finally {
       setBookingLoading(false);
     }
@@ -197,7 +285,7 @@ export default function HomeScreen({ navigation }: any) {
                 <View style={{ flexDirection: "row", alignItems: "center", marginTop: 2 }}>
                   <Ionicons name="location-outline" size={12} color="#DBEAFE" />
                   <Text style={styles.locationText}>
-                    {activeOutlet ? activeOutlet.city : "Pilih Cabang Bengkel"}
+                    {activeOutlet ? activeOutlet.city || activeOutlet.name : "Pilih Cabang Bengkel"}
                   </Text>
                 </View>
               </View>
@@ -319,7 +407,7 @@ export default function HomeScreen({ navigation }: any) {
                 <TouchableOpacity
                   key={srv.id}
                   style={styles.serviceRowCard}
-                  onPress={() => setDetailService(srv)}
+                  onPress={() => openServiceDetail(srv)}
                   activeOpacity={0.88}
                 >
                   <Image
@@ -425,37 +513,53 @@ export default function HomeScreen({ navigation }: any) {
               <Text style={styles.aboutBody}>{detailService.description}</Text>
 
               <Text style={[styles.aboutHeading, { marginTop: 16 }]}>Kendaraan & Jam</Text>
-              {vehicles.length === 0 ? (
+              <View style={{ flexDirection: "row", flexWrap: "wrap", marginBottom: 6 }}>
+                {vehicles.map((v) => {
+                  const active = String(v.id) === String(selectedVehicle);
+                  return (
+                    <TouchableOpacity
+                      key={v.id}
+                      style={[styles.filterPill, active && styles.filterPillActive]}
+                      onPress={() => {
+                        setSelectedVehicle(v.id);
+                        setBookingError(null);
+                      }}
+                    >
+                      <Text style={[styles.filterPillText, active && styles.filterPillTextActive]}>
+                        {v.brand} {v.model} ({v.licensePlate})
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
                 <TouchableOpacity
-                  style={styles.filterPill}
-                  onPress={() => {
-                    setDetailService(null);
-                    navigation.navigate("Profile");
-                  }}
+                  style={[styles.filterPill, showInlineVehicle && styles.filterPillActive]}
+                  onPress={() => setShowInlineVehicle((prev) => !prev)}
                 >
-                  <Text style={styles.filterPillText}>+ Tambah Kendaraan di Profil</Text>
+                  <Text
+                    style={[
+                      styles.filterPillText,
+                      showInlineVehicle && styles.filterPillTextActive,
+                    ]}
+                  >
+                    + Tambah Kendaraan
+                  </Text>
                 </TouchableOpacity>
-              ) : (
-                <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 10 }}>
-                  {vehicles.map((v) => {
-                    const active = v.id === selectedVehicle;
-                    return (
-                      <TouchableOpacity
-                        key={v.id}
-                        style={[styles.filterPill, active && styles.filterPillActive]}
-                        onPress={() => setSelectedVehicle(v.id)}
-                      >
-                        <Text style={[styles.filterPillText, active && styles.filterPillTextActive]}>
-                          {v.brand} {v.model} ({v.licensePlate})
-                        </Text>
-                      </TouchableOpacity>
-                    );
-                  })}
-                </ScrollView>
+              </View>
+
+              {showInlineVehicle && (
+                <InlineVehicleForm
+                  onCreated={(createdVehicle) => {
+                    setVehicles((prev) => [...prev, createdVehicle]);
+                    setSelectedVehicle(createdVehicle.id);
+                    setShowInlineVehicle(false);
+                    setBookingError(null);
+                  }}
+                  onCancel={vehicles.length > 0 ? () => setShowInlineVehicle(false) : undefined}
+                />
               )}
 
-              <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
-                {["09:00", "10:00", "13:30", "15:30"].map((jam) => {
+              <View style={{ flexDirection: "row", flexWrap: "wrap", marginBottom: 8 }}>
+                {TIME_SLOTS.map((jam) => {
                   const active = jam === selectedTime;
                   return (
                     <TouchableOpacity
@@ -470,6 +574,30 @@ export default function HomeScreen({ navigation }: any) {
                   );
                 })}
               </View>
+
+              <Text style={[styles.aboutHeading, { marginTop: 8 }]}>Pilih Metode Pembayaran</Text>
+              <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+                {PAYMENT_METHODS.map((pm) => {
+                  const active = pm.id === selectedPayment;
+                  return (
+                    <TouchableOpacity
+                      key={pm.id}
+                      style={[styles.filterPill, active && styles.filterPillActive]}
+                      onPress={() => setSelectedPayment(pm.id)}
+                    >
+                      <Text style={[styles.filterPillText, active && styles.filterPillTextActive]}>
+                        {pm.label}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+
+              {bookingError && (
+                <View style={styles.errorBanner}>
+                  <Text style={styles.errorBannerText}>{bookingError}</Text>
+                </View>
+              )}
             </ScrollView>
 
             <View style={styles.detailBottomBar}>
@@ -534,6 +662,40 @@ export default function HomeScreen({ navigation }: any) {
           </View>
         </View>
       </Modal>
+
+      {/* Modal Pembayaran Midtrans */}
+      <MidtransPaymentModal
+        visible={!!paymentSession}
+        session={paymentSession}
+        onPaid={(_updated, sess) => {
+          setPaymentSession(null);
+          if (sess.summary) {
+            setSuccessSummary({
+              ...sess.summary,
+              title: "Booking & Pembayaran Berhasil!",
+              subtitle: "Pembayaran telah terkonfirmasi lunas.",
+              paymentLabel: `${sess.summary.paymentLabel} • Lunas`,
+            });
+          } else {
+            navigation.navigate("History");
+          }
+        }}
+        onPayLater={() => {
+          setPaymentSession(null);
+          navigation.navigate("History");
+        }}
+      />
+
+      {/* Modal Konfirmasi Booking Berhasil */}
+      <BookingSuccessModal
+        visible={!!successSummary}
+        summary={successSummary}
+        onViewOrders={() => {
+          setSuccessSummary(null);
+          navigation.navigate("History");
+        }}
+        onClose={() => setSuccessSummary(null)}
+      />
     </View>
   );
 }
@@ -556,7 +718,14 @@ const styles = StyleSheet.create({
   headerIconBtn: { width: 34, height: 34, borderRadius: 10, alignItems: "center", justifyContent: "center" },
   searchRow: { flexDirection: "row", alignItems: "center" },
   searchBox: { flex: 1, flexDirection: "row", alignItems: "center", backgroundColor: "#FFFFFF", borderRadius: 12, paddingHorizontal: 12, height: 44 },
-  searchInput: { flex: 1, fontSize: 13, color: "#0F172A" },
+  searchInput: {
+    flex: 1,
+    fontSize: 13,
+    color: "#0F172A",
+    ...Platform.select({
+      web: { outlineWidth: 0, outlineStyle: "none" } as any,
+    }),
+  },
   filterSquareBtn: { width: 44, height: 44, borderRadius: 12, backgroundColor: "rgba(255,255,255,0.2)", alignItems: "center", justifyContent: "center", marginLeft: 10 },
   bodyPadding: { paddingHorizontal: 20, paddingTop: 18 },
   promoBanner: { backgroundColor: "#38BDF8", borderRadius: 18, padding: 16, flexDirection: "row", alignItems: "center", marginBottom: 20 },
@@ -609,4 +778,13 @@ const styles = StyleSheet.create({
   modalOverlay: { flex: 1, backgroundColor: "rgba(15,23,42,0.4)", justifyContent: "flex-end" },
   outletSheet: { backgroundColor: "#FFFFFF", borderTopLeftRadius: 24, borderTopRightRadius: 24, padding: 20 },
   outletOption: { padding: 14, borderRadius: 14, borderWidth: 1, borderColor: "#E2E8F0", marginBottom: 10 },
+  errorBanner: {
+    backgroundColor: "#FEF2F2",
+    borderWidth: 1,
+    borderColor: "#FECACA",
+    borderRadius: 12,
+    padding: 10,
+    marginTop: 8,
+  },
+  errorBannerText: { fontSize: 12, color: "#DC2626", fontWeight: "500" },
 });

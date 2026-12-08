@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useCallback } from "react";
 import {
   View,
   Text,
@@ -6,19 +6,39 @@ import {
   TouchableOpacity,
   Image,
   Modal,
-  Alert,
   ActivityIndicator,
   StyleSheet,
   Platform,
 } from "react-native";
+import { useFocusEffect } from "@react-navigation/native";
 import { Ionicons } from "@expo/vector-icons";
-import api, { unwrapData } from "../services/api";
+import api, {
+  unwrapData,
+  SERVER_URL,
+  getErrorMessage,
+  createMidtransSnapSession,
+} from "../services/api";
+import InlineVehicleForm from "../components/InlineVehicleForm";
+import BookingSuccessModal, { BookingSuccessSummary } from "../components/BookingSuccessModal";
+import MidtransPaymentModal, { MidtransPaymentSession } from "../components/MidtransPaymentModal";
+import {
+  PAYMENT_METHODS,
+  PaymentMethodCode,
+  TIME_SLOTS,
+  buildBookingDateIso,
+  getPaymentMethodLabel,
+  isOnlinePayment,
+} from "../constants/booking";
 
 const SERVICE_IMAGES = [
-  "https://images.unsplash.com/photo-1619642751034-765dfdf7c58e?auto=format&fit=crop&w=600&q=80",
-  "https://images.unsplash.com/photo-1486262715619-67b85e0b08d3?auto=format&fit=crop&w=600&q=80",
-  "https://images.unsplash.com/photo-1503376780353-7e6692767b70?auto=format&fit=crop&w=600&q=80",
-  "https://images.unsplash.com/photo-1549317661-bd32c8ce0db2?auto=format&fit=crop&w=600&q=80",
+  `${SERVER_URL}/uploads/images/air-filter.png`,
+  `${SERVER_URL}/uploads/images/oil-car.png`,
+  `${SERVER_URL}/uploads/images/battery.png`,
+  `${SERVER_URL}/uploads/images/workshop.jpg`,
+  `${SERVER_URL}/uploads/images/brake-pad.png`,
+  `${SERVER_URL}/uploads/images/tire.png`,
+  `${SERVER_URL}/uploads/images/fluid.png`,
+  `${SERVER_URL}/uploads/images/spark-plug.png`,
 ];
 
 export default function BookingScreen({ navigation }: any) {
@@ -32,7 +52,34 @@ export default function BookingScreen({ navigation }: any) {
   const [selectedOutletId, setSelectedOutletId] = useState<string>("");
   const [selectedVehicleId, setSelectedVehicleId] = useState<string>("");
   const [selectedTime, setSelectedTime] = useState("10:00");
+  const [selectedPayment, setSelectedPayment] = useState<PaymentMethodCode>("CASH");
+  const [showInlineVehicle, setShowInlineVehicle] = useState(false);
+  const [bookingError, setBookingError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [successSummary, setSuccessSummary] = useState<BookingSuccessSummary | null>(null);
+  const [paymentSession, setPaymentSession] = useState<MidtransPaymentSession | null>(null);
+
+  const refreshVehicles = useCallback(async () => {
+    try {
+      const vRes = await api.get("/vehicles/my");
+      const raw = unwrapData(vRes);
+      const list = Array.isArray(raw) ? raw : raw?.vehicles;
+      if (Array.isArray(list)) {
+        setVehicles(list);
+        if (list.length > 0) {
+          setSelectedVehicleId((prev) => prev || list[0].id);
+        }
+      }
+    } catch {
+      // Ignore silent vehicle refresh errors
+    }
+  }, []);
+
+  useFocusEffect(
+    useCallback(() => {
+      refreshVehicles();
+    }, [refreshVehicles])
+  );
 
   useEffect(() => {
     const loadMaster = async () => {
@@ -40,11 +87,12 @@ export default function BookingScreen({ navigation }: any) {
         const [sRes, oRes, vRes] = await Promise.allSettled([
           api.get("/services"),
           api.get("/outlets"),
-          api.get("/vehicles"),
+          api.get("/vehicles/my"),
         ]);
 
         if (sRes.status === "fulfilled") {
-          const list = unwrapData(sRes.value);
+          const raw = unwrapData(sRes.value);
+          const list = Array.isArray(raw) ? raw : raw?.services;
           if (Array.isArray(list)) {
             setServices(
               list.map((s: any, idx: number) => ({
@@ -57,14 +105,16 @@ export default function BookingScreen({ navigation }: any) {
           }
         }
         if (oRes.status === "fulfilled") {
-          const list = unwrapData(oRes.value);
+          const raw = unwrapData(oRes.value);
+          const list = Array.isArray(raw) ? raw : raw?.outlets;
           if (Array.isArray(list) && list.length > 0) {
             setOutlets(list);
             setSelectedOutletId(list[0].id);
           }
         }
         if (vRes.status === "fulfilled") {
-          const list = unwrapData(vRes.value);
+          const raw = unwrapData(vRes.value);
+          const list = Array.isArray(raw) ? raw : raw?.vehicles;
           if (Array.isArray(list) && list.length > 0) {
             setVehicles(list);
             setSelectedVehicleId(list[0].id);
@@ -82,35 +132,76 @@ export default function BookingScreen({ navigation }: any) {
   const toggleSave = (id: string) =>
     setSavedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
 
+  const openBookingSheet = (srv: any) => {
+    setBookingError(null);
+    setShowInlineVehicle(vehicles.length === 0);
+    setBookingItem(srv);
+  };
+
   const confirmBooking = async () => {
     if (!bookingItem) return;
-    if (!selectedVehicleId || !selectedOutletId) {
-      Alert.alert(
-        "Data Belum Lengkap",
-        "Pastikan kendaraan sudah terdaftar di Profil dan cabang bengkel tersedia."
-      );
+    setBookingError(null);
+
+    if (!selectedOutletId) {
+      setBookingError("Cabang bengkel belum tersedia. Silakan coba lagi.");
+      return;
+    }
+    if (!selectedVehicleId) {
+      setShowInlineVehicle(true);
+      setBookingError("Pilih atau tambahkan data kendaraan Anda terlebih dahulu.");
       return;
     }
 
     try {
       setSubmitting(true);
-      await api.post("/bookings", {
-        vehicleId: selectedVehicleId,
-        outletId: selectedOutletId,
-        serviceIds: [bookingItem.id],
-        scheduledAt: new Date().toISOString(),
+      const res = await api.post("/bookings", {
+        vehicleId: Number(selectedVehicleId),
+        outletId: Number(selectedOutletId),
+        serviceId: Number(bookingItem.id),
+        bookingDate: buildBookingDateIso(selectedTime),
+        paymentMethod: selectedPayment,
       });
 
+      const rawBooking = unwrapData(res);
+      const created = rawBooking?.booking || rawBooking;
+      const chosenOutlet = outlets.find((o) => String(o.id) === String(selectedOutletId));
+      const chosenVehicle = vehicles.find((v) => String(v.id) === String(selectedVehicleId));
+
       const chosenName = bookingItem.name;
-      setBookingItem(null);
-      Alert.alert("Booking Berhasil", `${chosenName} pukul ${selectedTime} WIB tercatat.`, [
-        { text: "Lihat Riwayat", onPress: () => navigation.navigate("History") },
-      ]);
+      const chosenPrice = Number(created?.totalPrice ?? bookingItem.price);
+      const bookingCode = created?.bookingCode || `TLR-${created?.id || "BARU"}`;
+      const paymentLabel = getPaymentMethodLabel(selectedPayment);
+      const summary: BookingSuccessSummary = {
+        bookingCode,
+        serviceName: chosenName,
+        outletName: chosenOutlet?.name || "Tallero Auto Center",
+        scheduleLabel: `Hari ini • ${selectedTime} WIB`,
+        vehicleLabel: chosenVehicle
+          ? `${chosenVehicle.brand} ${chosenVehicle.model} (${chosenVehicle.licensePlate})`
+          : "Kendaraan Terpilih",
+        paymentLabel,
+        totalPrice: chosenPrice,
+      };
+
+      if (isOnlinePayment(selectedPayment)) {
+        const snap = await createMidtransSnapSession(created.id);
+        setBookingItem(null);
+        setPaymentSession({
+          bookingId: created.id,
+          bookingCode,
+          serviceName: chosenName,
+          paymentMethod: selectedPayment,
+          paymentMethodLabel: paymentLabel,
+          totalPrice: chosenPrice,
+          redirectUrl: snap.redirectUrl,
+          summary,
+        });
+      } else {
+        setBookingItem(null);
+        setSuccessSummary(summary);
+      }
     } catch (err: any) {
-      Alert.alert(
-        "Gagal Booking",
-        err?.response?.data?.message || "Gagal menyimpan jadwal booking."
-      );
+      setBookingError(getErrorMessage(err, "Gagal menyimpan jadwal booking."));
     } finally {
       setSubmitting(false);
     }
@@ -140,7 +231,7 @@ export default function BookingScreen({ navigation }: any) {
               <TouchableOpacity
                 key={srv.id}
                 style={styles.card}
-                onPress={() => setBookingItem(srv)}
+                onPress={() => openBookingSheet(srv)}
                 activeOpacity={0.88}
               >
                 <Image source={{ uri: srv.imageUrl }} style={styles.thumb} resizeMode="cover" />
@@ -188,71 +279,108 @@ export default function BookingScreen({ navigation }: any) {
                 </TouchableOpacity>
               </View>
 
-              <Text style={styles.outletText}>Pilih Kendaraan</Text>
-              <View style={{ flexDirection: "row", flexWrap: "wrap", marginVertical: 8 }}>
-                {vehicles.length === 0 ? (
-                  <TouchableOpacity
-                    style={styles.pill}
-                    onPress={() => {
-                      setBookingItem(null);
-                      navigation.navigate("Profile");
-                    }}
-                  >
-                    <Text style={styles.pillText}>+ Tambah Kendaraan di Profil</Text>
-                  </TouchableOpacity>
-                ) : (
-                  vehicles.map((v) => {
-                    const active = v.id === selectedVehicleId;
+              <ScrollView showsVerticalScrollIndicator={false}>
+                <Text style={styles.outletText}>Pilih Kendaraan</Text>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", marginVertical: 8 }}>
+                  {vehicles.map((v) => {
+                    const active = String(v.id) === String(selectedVehicleId);
                     return (
                       <TouchableOpacity
                         key={v.id}
                         style={[styles.pill, active && styles.pillActive]}
-                        onPress={() => setSelectedVehicleId(v.id)}
+                        onPress={() => {
+                          setSelectedVehicleId(v.id);
+                          setBookingError(null);
+                        }}
                       >
                         <Text style={[styles.pillText, active && styles.pillTextActive]}>
-                          {v.brand} ({v.licensePlate})
+                          {v.brand} {v.model} ({v.licensePlate})
                         </Text>
                       </TouchableOpacity>
                     );
-                  })
+                  })}
+                  <TouchableOpacity
+                    style={[styles.pill, showInlineVehicle && styles.pillActive]}
+                    onPress={() => setShowInlineVehicle((prev) => !prev)}
+                  >
+                    <Text style={[styles.pillText, showInlineVehicle && styles.pillTextActive]}>
+                      + Tambah Kendaraan
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+
+                {showInlineVehicle && (
+                  <InlineVehicleForm
+                    onCreated={(createdVehicle) => {
+                      setVehicles((prev) => [...prev, createdVehicle]);
+                      setSelectedVehicleId(createdVehicle.id);
+                      setShowInlineVehicle(false);
+                      setBookingError(null);
+                    }}
+                    onCancel={vehicles.length > 0 ? () => setShowInlineVehicle(false) : undefined}
+                  />
                 )}
-              </View>
 
-              <Text style={styles.outletText}>Pilih Cabang Bengkel</Text>
-              <View style={{ flexDirection: "row", flexWrap: "wrap", marginVertical: 8 }}>
-                {outlets.map((o) => {
-                  const active = o.id === selectedOutletId;
-                  return (
-                    <TouchableOpacity
-                      key={o.id}
-                      style={[styles.pill, active && styles.pillActive]}
-                      onPress={() => setSelectedOutletId(o.id)}
-                    >
-                      <Text style={[styles.pillText, active && styles.pillTextActive]}>
-                        {o.name}
-                      </Text>
-                    </TouchableOpacity>
-                  );
-                })}
-              </View>
+                <Text style={styles.outletText}>Pilih Cabang Bengkel</Text>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", marginVertical: 8 }}>
+                  {outlets.map((o) => {
+                    const active = String(o.id) === String(selectedOutletId);
+                    return (
+                      <TouchableOpacity
+                        key={o.id}
+                        style={[styles.pill, active && styles.pillActive]}
+                        onPress={() => setSelectedOutletId(o.id)}
+                      >
+                        <Text style={[styles.pillText, active && styles.pillTextActive]}>
+                          {o.name}
+                        </Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </View>
 
-              <Text style={styles.outletText}>Pilih Jam Kedatangan</Text>
-              <View style={{ flexDirection: "row", flexWrap: "wrap", marginVertical: 10 }}>
-                {["09:00", "10:00", "13:30", "15:30"].map((jam) => {
-                  const active = jam === selectedTime;
-                  return (
-                    <TouchableOpacity
-                      key={jam}
-                      style={[styles.pill, active && styles.pillActive]}
-                      onPress={() => setSelectedTime(jam)}
-                    >
-                      <Text style={[styles.pillText, active && styles.pillTextActive]}>
-                        {jam} WIB
-                      </Text>
-                    </TouchableOpacity>
-                  );
-                })}
-              </View>
+                <Text style={styles.outletText}>Pilih Jam Kedatangan</Text>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", marginVertical: 8 }}>
+                  {TIME_SLOTS.map((jam) => {
+                    const active = jam === selectedTime;
+                    return (
+                      <TouchableOpacity
+                        key={jam}
+                        style={[styles.pill, active && styles.pillActive]}
+                        onPress={() => setSelectedTime(jam)}
+                      >
+                        <Text style={[styles.pillText, active && styles.pillTextActive]}>
+                          {jam} WIB
+                        </Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </View>
+
+                <Text style={styles.outletText}>Pilih Metode Pembayaran</Text>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", marginVertical: 8 }}>
+                  {PAYMENT_METHODS.map((pm) => {
+                    const active = pm.id === selectedPayment;
+                    return (
+                      <TouchableOpacity
+                        key={pm.id}
+                        style={[styles.pill, active && styles.pillActive]}
+                        onPress={() => setSelectedPayment(pm.id)}
+                      >
+                        <Text style={[styles.pillText, active && styles.pillTextActive]}>
+                          {pm.label}
+                        </Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </View>
+
+                {bookingError && (
+                  <View style={styles.errorBanner}>
+                    <Text style={styles.errorBannerText}>{bookingError}</Text>
+                  </View>
+                )}
+              </ScrollView>
 
               <TouchableOpacity
                 style={styles.bookBtn}
@@ -271,6 +399,38 @@ export default function BookingScreen({ navigation }: any) {
           </View>
         )}
       </Modal>
+
+      <MidtransPaymentModal
+        visible={!!paymentSession}
+        session={paymentSession}
+        onPaid={(_updated, sess) => {
+          setPaymentSession(null);
+          if (sess.summary) {
+            setSuccessSummary({
+              ...sess.summary,
+              title: "Booking & Pembayaran Berhasil!",
+              subtitle: "Pembayaran telah terkonfirmasi lunas.",
+              paymentLabel: `${sess.summary.paymentLabel} • Lunas`,
+            });
+          } else {
+            navigation.navigate("History");
+          }
+        }}
+        onPayLater={() => {
+          setPaymentSession(null);
+          navigation.navigate("History");
+        }}
+      />
+
+      <BookingSuccessModal
+        visible={!!successSummary}
+        summary={successSummary}
+        onViewOrders={() => {
+          setSuccessSummary(null);
+          navigation.navigate("History");
+        }}
+        onClose={() => setSuccessSummary(null)}
+      />
     </View>
   );
 }
@@ -319,8 +479,23 @@ const styles = StyleSheet.create({
   ratingRow: { flexDirection: "row", alignItems: "center", marginTop: 4 },
   ratingText: { fontSize: 11, color: "#64748B", marginLeft: 4 },
   modalOverlay: { flex: 1, backgroundColor: "rgba(15,23,42,0.4)", justifyContent: "flex-end" },
-  sheet: { backgroundColor: "#FFFFFF", borderTopLeftRadius: 24, borderTopRightRadius: 24, padding: 20 },
+  sheet: {
+    backgroundColor: "#FFFFFF",
+    borderTopLeftRadius: 24,
+    borderTopRightRadius: 24,
+    padding: 20,
+    maxHeight: "88%",
+  },
   sheetHeader: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginBottom: 10 },
   bookBtn: { backgroundColor: "#1D4ED8", paddingVertical: 14, borderRadius: 12, alignItems: "center", marginTop: 6 },
   bookBtnText: { color: "#FFFFFF", fontSize: 14, fontWeight: "700" },
+  errorBanner: {
+    backgroundColor: "#FEF2F2",
+    borderWidth: 1,
+    borderColor: "#FECACA",
+    borderRadius: 12,
+    padding: 10,
+    marginBottom: 8,
+  },
+  errorBannerText: { fontSize: 12, color: "#DC2626", fontWeight: "500" },
 });

@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   View,
   Text,
@@ -16,23 +16,42 @@ import { LinearGradient } from "expo-linear-gradient";
 import { Ionicons } from "@expo/vector-icons";
 import { StatusBar } from "expo-status-bar";
 import AsyncStorage from "@react-native-async-storage/async-storage";
+import { RouteProp } from "@react-navigation/native";
 import { NativeStackNavigationProp } from "@react-navigation/native-stack";
 import { RootStackParamList } from "../types/navigation";
-import api, { unwrapData } from "../services/api";
+import api, { getErrorMessage, unwrapData } from "../services/api";
+
+const showAlert = (title: string, message: string) => {
+  if (Platform.OS === "web") {
+    if (typeof window !== "undefined") window.alert(`${title}\n\n${message}`);
+    return;
+  }
+  Alert.alert(title, message);
+};
 
 type LoginScreenProps = {
   navigation: NativeStackNavigationProp<RootStackParamList, "Login">;
+  route?: RouteProp<RootStackParamList, "Login">;
 };
 
-export default function LoginScreen({ navigation }: LoginScreenProps) {
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
+export default function LoginScreen({ navigation, route }: LoginScreenProps) {
+  const [email, setEmail] = useState(route?.params?.email ?? "");
+  const [password, setPassword] = useState(route?.params?.password ?? "");
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
 
+  useEffect(() => {
+    if (route?.params?.email !== undefined) {
+      setEmail(route.params.email);
+    }
+    if (route?.params?.password !== undefined) {
+      setPassword(route.params.password);
+    }
+  }, [route?.params?.email, route?.params?.password]);
+
   const handleLogin = async () => {
     if (!email.trim() || !password.trim()) {
-      Alert.alert(
+      showAlert(
         "Data Belum Lengkap",
         "Masukkan email dan kata sandi terlebih dahulu."
       );
@@ -55,10 +74,11 @@ export default function LoginScreen({ navigation }: LoginScreenProps) {
 
       navigation.replace("MainApp");
     } catch (err: any) {
-      const msg =
-        err?.response?.data?.message ||
-        "Email atau kata sandi salah, atau server backend belum aktif.";
-      Alert.alert("Gagal Masuk", msg);
+      const msg = getErrorMessage(
+        err,
+        "Email atau kata sandi salah, atau server backend belum aktif."
+      );
+      showAlert("Gagal Masuk", msg);
     } finally {
       setLoading(false);
     }
@@ -114,6 +134,8 @@ export default function LoginScreen({ navigation }: LoginScreenProps) {
                 placeholderTextColor="#94A3B8"
                 keyboardType="email-address"
                 autoCapitalize="none"
+                autoComplete="email"
+                textContentType="emailAddress"
                 style={styles.textInput}
               />
             </View>
@@ -232,7 +254,15 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
-  textInput: { flex: 1, marginLeft: 10, fontSize: 13, color: "#0F172A" },
+  textInput: {
+    flex: 1,
+    marginLeft: 10,
+    fontSize: 13,
+    color: "#0F172A",
+    ...Platform.select({
+      web: { outlineWidth: 0, outlineStyle: "none" } as any,
+    }),
+  },
   eyeBtn: { padding: 6 },
   loginBtn: {
     backgroundColor: "#1D4ED8",

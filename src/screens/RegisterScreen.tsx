@@ -17,7 +17,20 @@ import { StatusBar } from "expo-status-bar";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { NativeStackNavigationProp } from "@react-navigation/native-stack";
 import { RootStackParamList } from "../types/navigation";
-import api, { unwrapData } from "../services/api";
+import api, { getErrorMessage, unwrapData } from "../services/api";
+
+const showAlert = (title: string, message: string, onConfirm?: () => void) => {
+  if (Platform.OS === "web") {
+    if (typeof window !== "undefined") window.alert(`${title}\n\n${message}`);
+    onConfirm?.();
+    return;
+  }
+  Alert.alert(
+    title,
+    message,
+    onConfirm ? [{ text: "Lanjut", onPress: onConfirm }] : undefined
+  );
+};
 
 type RegisterScreenProps = {
   navigation: NativeStackNavigationProp<RootStackParamList, "Register">;
@@ -34,7 +47,7 @@ export default function RegisterScreen({ navigation }: RegisterScreenProps) {
 
   const handleRegister = async () => {
     if (!name.trim() || !phone.trim() || !email.trim() || !password.trim()) {
-      Alert.alert(
+      showAlert(
         "Data Belum Lengkap",
         "Nama lengkap, nomor WhatsApp, email, dan kata sandi wajib diisi."
       );
@@ -62,20 +75,20 @@ export default function RegisterScreen({ navigation }: RegisterScreenProps) {
       if (token) await AsyncStorage.setItem("tallero_token", token);
       await AsyncStorage.setItem("tallero_user", JSON.stringify(user));
 
-      Alert.alert("Registrasi Berhasil", "Akun berhasil dibuat!", [
-        {
-          text: "Lanjut",
-          onPress: () =>
-            token
-              ? navigation.replace("MainApp")
-              : navigation.replace("Login"),
-        },
-      ]);
+      showAlert("Registrasi Berhasil", "Akun berhasil dibuat!", () =>
+        token
+          ? navigation.replace("MainApp")
+          : navigation.replace("Login", {
+              email: email.trim(),
+              password,
+            })
+      );
     } catch (err: any) {
-      const msg =
-        err?.response?.data?.message ||
-        "Registrasi gagal. Periksa kembali data atau koneksi backend.";
-      Alert.alert("Gagal Daftar", msg);
+      const msg = getErrorMessage(
+        err,
+        "Registrasi gagal. Periksa kembali data atau koneksi backend."
+      );
+      showAlert("Gagal Daftar", msg);
     } finally {
       setLoading(false);
     }
@@ -128,6 +141,8 @@ export default function RegisterScreen({ navigation }: RegisterScreenProps) {
                 onChangeText={setName}
                 placeholder="Contoh: Budi Santoso"
                 placeholderTextColor="#94A3B8"
+                autoComplete="one-time-code"
+                importantForAutofill="no"
                 style={styles.textInput}
               />
             </View>
@@ -143,6 +158,8 @@ export default function RegisterScreen({ navigation }: RegisterScreenProps) {
                 placeholder="0812xxxxxxxx"
                 placeholderTextColor="#94A3B8"
                 keyboardType="phone-pad"
+                autoComplete="one-time-code"
+                importantForAutofill="no"
                 style={styles.textInput}
               />
             </View>
@@ -159,6 +176,9 @@ export default function RegisterScreen({ navigation }: RegisterScreenProps) {
                 placeholderTextColor="#94A3B8"
                 keyboardType="email-address"
                 autoCapitalize="none"
+                autoComplete="one-time-code"
+                importantForAutofill="no"
+                textContentType="emailAddress"
                 style={styles.textInput}
               />
             </View>
@@ -173,6 +193,8 @@ export default function RegisterScreen({ navigation }: RegisterScreenProps) {
                 onChangeText={setAddress}
                 placeholder="Kota atau alamat domisili"
                 placeholderTextColor="#94A3B8"
+                autoComplete="one-time-code"
+                importantForAutofill="no"
                 style={styles.textInput}
               />
             </View>
@@ -188,6 +210,8 @@ export default function RegisterScreen({ navigation }: RegisterScreenProps) {
                 placeholder="Minimal 6 karakter"
                 placeholderTextColor="#94A3B8"
                 secureTextEntry={!showPassword}
+                autoComplete="one-time-code"
+                textContentType="oneTimeCode"
                 style={styles.textInput}
               />
               <TouchableOpacity
@@ -291,7 +315,15 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
-  textInput: { flex: 1, marginLeft: 10, fontSize: 13, color: "#0F172A" },
+  textInput: {
+    flex: 1,
+    marginLeft: 10,
+    fontSize: 13,
+    color: "#0F172A",
+    ...Platform.select({
+      web: { outlineWidth: 0, outlineStyle: "none" } as any,
+    }),
+  },
   eyeBtn: { padding: 6 },
   submitBtn: {
     backgroundColor: "#1D4ED8",
